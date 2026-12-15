@@ -1,0 +1,294 @@
+# Real-Time AWS Data Pipeline with Kinesis Firehose, S3, CloudWatch, SNS, and SES (Terraform)
+
+## Project Overview
+This project provisions an end-to-end real-time streaming data pipeline on AWS using Terraform. The infrastructure ingests streaming data via Amazon Kinesis Data Firehose, stages objects securely in an Amazon S3 bucket with a private ACL and least-privilege IAM permissions, monitors delivery failures using Amazon CloudWatch, and triggers automated email alerts through Amazon SNS and Amazon SES.
+
+---
+
+## Architecture & Resource Breakdown
+* **Amazon Kinesis Data Firehose (`datacenter-firehose`):** Streams incoming records directly to an extended S3 destination.
+* **Amazon S3 (`datacenter-staging-706867228`):** Serves as the staging bucket with `BucketOwnerPreferred` ownership controls and a `private` ACL.
+* **AWS IAM (`datacenter-firehose-role` & `datacenter-firehose-policy`):** Enforces least-privilege permissions allowing `firehose.amazonaws.com` to write and manage multipart uploads strictly within the staging bucket.
+* **Amazon CloudWatch (`datacenter-firehose-failures`):** Monitors the `DeliveryToS3.Failures` metric under the `AWS/Firehose` namespace and triggers whenever `Sum > 0` within a 60-second evaluation period.
+* **Amazon SNS (`datacenter-alert-topic`):** Receives alarm state transitions from CloudWatch and fans out alerts to subscribed endpoints.
+* **Amazon SES (`datacenter@example.com`):** Registers and verifies the alert email identity subscribed to the SNS topic.
+
+---
+
+## Repository Structure
+```text
+terraform/
+├── main.tf              # Core AWS infrastructure resources (S3, IAM, Firehose, SES, SNS, CloudWatch)
+├── variables.tf         # Input variable declarations
+├── terraform.tfvars     # Environment-specific variable assignments
+├── outputs.tf           # Exported resource attributes and identifiers
+├── provider.tf          # AWS provider configuration
+└── README.md            # Project documentation and execution previews
+Terraform Configuration Files
+variables.tf
+Terraform
+variable "KKE_STAGING_BUCKET_NAME" {
+  description = "Name of the S3 bucket for staging data"
+  type        = string
+}
+
+variable "KKE_FIREHOSE_ROLE_NAME" {
+  description = "Name of the IAM role for the Firehose delivery stream"
+  type        = string
+}
+
+variable "KKE_FIREHOSE_POLICY_NAME" {
+  description = "Name of the IAM policy for the Firehose delivery stream"
+  type        = string
+}
+
+variable "KKE_FIREHOSE_NAME" {
+  description = "Name of the Kinesis Firehose delivery stream"
+  type        = string
+}
+
+variable "KKE_SNS_TOPIC_NAME" {
+  description = "Name of the SNS topic for alerts"
+  type        = string
+}
+
+variable "KKE_CLOUDWATCH_ALARM_NAME" {
+  description = "Name of the CloudWatch alarm to monitor Firehose delivery failures"
+  type        = string
+}
+
+variable "KKE_ALERT_EMAIL" {
+  description = "Email address to receive SNS alerts through SES"
+  type        = string
+}
+terraform.tfvars
+Terraform
+KKE_STAGING_BUCKET_NAME   = "datacenter-staging-706867228"
+KKE_FIREHOSE_ROLE_NAME    = "datacenter-firehose-role"
+KKE_FIREHOSE_POLICY_NAME  = "datacenter-firehose-policy"
+KKE_FIREHOSE_NAME         = "datacenter-firehose"
+KKE_SNS_TOPIC_NAME        = "datacenter-alert-topic"
+KKE_CLOUDWATCH_ALARM_NAME = "datacenter-firehose-failures"
+KKE_ALERT_EMAIL           = "datacenter@example.com"
+main.tf
+Terraform
+# 1. S3 Bucket & Private ACL
+resource "aws_s3_bucket" "staging_bucket" {
+  bucket = var.KKE_STAGING_BUCKET_NAME
+}
+
+resource "aws_s3_bucket_ownership_controls" "staging_bucket_ownership" {
+  bucket = aws_s3_bucket.staging_bucket.id
+
+  rule {
+    object_ownership = "BucketOwnerPreferred"
+  }
+}
+
+resource "aws_s3_bucket_acl" "staging_bucket_acl" {
+  depends_on = [aws_s3_bucket_ownership_controls.staging_bucket_ownership]
+  bucket     = aws_s3_bucket.staging_bucket.id
+  acl        = "private"
+}
+
+# 2. IAM Role & Least-Privilege Policy for Firehose
+resource "aws_iam_role" "firehose_role" {
+  name = var.KKE_FIREHOSE_ROLE_NAME
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "firehose.amazonaws.com"
+        }
+      }
+    ]
+  })
+}
+
+resource "aws_iam_policy" "firehose_policy" {
+  name        = var.KKE_FIREHOSE_POLICY_NAME
+  description = "Least privilege policy allowing Kinesis Firehose to write to S3 staging bucket"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "s3:AbortMultipartUpload",
+          "s3:GetBucketLocation",
+          "s3:GetObject",
+          "s3:ListBucket",
+          "s3:ListBucketMultipartUploads",
+          "s3:PutObject"
+        ]
+        Resource = [
+          aws_s3_bucket.staging_bucket.arn,
+          "${aws_s3_bucket.staging_bucket.arn}/*"
+        ]
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "firehose_policy_attach" {
+  role       = aws_iam_role.firehose_role.name
+  policy_arn = aws_iam_policy.firehose_policy.arn
+}
+
+# 3. Kinesis Data Firehose Delivery Stream
+resource "aws_kinesis_firehose_delivery_stream" "datacenter_firehose" {
+  name        = var.KKE_FIREHOSE_NAME
+  destination = "extended_s3"
+
+  extended_s3_configuration {
+    role_arn   = aws_iam_role.firehose_role.arn
+    bucket_arn = aws_s3_bucket.staging_bucket.arn
+  }
+
+  depends_on = [aws_iam_role_policy_attachment.firehose_policy_attach]
+}
+
+# 4. SES Email Identity
+resource "aws_ses_email_identity" "alert_email" {
+  email = var.KKE_ALERT_EMAIL
+}
+
+# 5. SNS Topic & Email Subscription
+resource "aws_sns_topic" "alert_topic" {
+  name = var.KKE_SNS_TOPIC_NAME
+}
+
+resource "aws_sns_topic_subscription" "email_subscription" {
+  topic_arn = aws_sns_topic.alert_topic.arn
+  protocol  = "email"
+  endpoint  = aws_ses_email_identity.alert_email.email
+}
+
+# 6. CloudWatch Metric Alarm for Firehose Delivery Failures
+resource "aws_cloudwatch_metric_alarm" "firehose_failures" {
+  alarm_name          = var.KKE_CLOUDWATCH_ALARM_NAME
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "DeliveryToS3.Failures"
+  namespace           = "AWS/Firehose"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 0
+  alarm_description   = "Triggers when Kinesis Firehose fails to deliver records to S3"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    DeliveryStreamName = aws_kinesis_firehose_delivery_stream.datacenter_firehose.name
+  }
+
+  alarm_actions = [aws_sns_topic.alert_topic.arn]
+}
+outputs.tf
+Terraform
+output "kke_staging_bucket_name" {
+  description = "Name of the bucket used"
+  value       = aws_s3_bucket.staging_bucket.bucket
+}
+
+output "kke_firehose_name" {
+  description = "Name of the firehose delivery stream used"
+  value       = aws_kinesis_firehose_delivery_stream.datacenter_firehose.name
+}
+
+output "kke_sns_topic_name" {
+  description = "Name of the sns topic used"
+  value       = aws_sns_topic.alert_topic.name
+}
+
+output "kke_cloudwatch_alarm_name" {
+  description = "Name of the cloudwatch alarm used"
+  value       = aws_cloudwatch_metric_alarm.firehose_failures.alarm_name
+}
+
+output "kke_ses_identity" {
+  description = "Name of the ses identity used"
+  value       = aws_ses_email_identity.alert_email.email
+}
+provider.tf
+Terraform
+provider "aws" {
+  region                      = "us-east-1"
+  s3_use_path_style           = true
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+}
+Deployment & Terminal Execution Previews
+1. Initialization (terraform init)
+Plaintext
+Initializing the backend...
+Initializing provider plugins...
+- Finding latest version of hashicorp/aws...
+- Installing hashicorp/aws v6.75.0...
+- Installed hashicorp/aws v6.75.0 (signed by HashiCorp)
+
+Terraform has been successfully initialized!
+2. Provisioning (terraform apply -auto-approve)
+Plaintext
+aws_s3_bucket.staging_bucket: Creating...
+aws_s3_bucket.staging_bucket: Creation complete after 1s [id=datacenter-staging-706867228]
+aws_s3_bucket_ownership_controls.staging_bucket_ownership: Creating...
+aws_iam_policy.firehose_policy: Creating...
+aws_s3_bucket_ownership_controls.staging_bucket_ownership: Creation complete after 0s [id=datacenter-staging-706867228]
+aws_iam_policy.firehose_policy: Creation complete after 0s [id=arn:aws:iam::000000000000:policy/datacenter-firehose-policy]
+aws_s3_bucket_acl.staging_bucket_acl: Creating...
+aws_iam_role_policy_attachment.firehose_policy_attach: Creating...
+aws_iam_role_policy_attachment.firehose_policy_attach: Creation complete after 0s [id=datacenter-firehose-role/arn:aws:iam::000000000000:policy/datacenter-firehose-policy]
+aws_s3_bucket_acl.staging_bucket_acl: Creation complete after 0s [id=datacenter-staging-706867228,private]
+aws_kinesis_firehose_delivery_stream.datacenter_firehose: Creating...
+aws_kinesis_firehose_delivery_stream.datacenter_firehose: Creation complete after 0s [id=arn:aws:firehose:us-east-1:000000000000:deliverystream/datacenter-firehose]
+aws_cloudwatch_metric_alarm.firehose_failures: Creating...
+aws_cloudwatch_metric_alarm.firehose_failures: Creation complete after 0s [id=datacenter-firehose-failures]
+
+Apply complete! Resources: 11 added, 0 changed, 0 destroyed.
+
+Outputs:
+
+kke_cloudwatch_alarm_name = "datacenter-firehose-failures"
+kke_firehose_name = "datacenter-firehose"
+kke_ses_identity = "datacenter@example.com"
+kke_sns_topic_name = "datacenter-alert-topic"
+kke_staging_bucket_name = "datacenter-staging-706867228"
+3. Drift & State Verification (terraform plan)
+Plaintext
+aws_ses_email_identity.alert_email: Refreshing state... [id=datacenter@example.com]
+aws_iam_role.firehose_role: Refreshing state... [id=datacenter-firehose-role]
+aws_sns_topic.alert_topic: Refreshing state... [id=arn:aws:sns:us-east-1:000000000000:datacenter-alert-topic]
+aws_s3_bucket.staging_bucket: Refreshing state... [id=datacenter-staging-706867228]
+aws_sns_topic_subscription.email_subscription: Refreshing state... [id=arn:aws:sns:us-east-1:000000000000:datacenter-alert-topic:768b7a99-042b-4950-9224-9d0018d6c69b]
+aws_s3_bucket_ownership_controls.staging_bucket_ownership: Refreshing state... [id=datacenter-staging-706867228]
+aws_iam_policy.firehose_policy: Refreshing state... [id=arn:aws:iam::000000000000:policy/datacenter-firehose-policy]
+aws_s3_bucket_acl.staging_bucket_acl: Refreshing state... [id=datacenter-staging-706867228,private]
+aws_iam_role_policy_attachment.firehose_policy_attach: Refreshing state... [id=datacenter-firehose-role/arn:aws:iam::000000000000:policy/datacenter-firehose-policy]
+aws_kinesis_firehose_delivery_stream.datacenter_firehose: Refreshing state... [id=arn:aws:firehose:us-east-1:000000000000:deliverystream/datacenter-firehose]
+aws_cloudwatch_metric_alarm.firehose_failures: Refreshing state... [id=datacenter-firehose-failures]
+
+No changes. Your infrastructure matches the configuration.
+
+Terraform has compared your real infrastructure against your
+configuration and found no differences, so no changes are
+needed.
+Troubleshooting & Root-Cause Log
+1. Duplicate Provider & Resource Definitions
+Symptom: Error: Duplicate provider configuration and Error: Duplicate resource configuration between main.tf and provider.tf.
+
+Root Cause: Terraform merges all .tf files within the working directory (/home/bob/terraform) into a single module namespace. Defining provider "aws" or resource blocks in both files caused collisions.
+
+Resolution: Isolated provider configuration exclusively inside provider.tf and moved all 11 infrastructure resources into main.tf.
+
+2. S3 Virtual-Hosted-Style DNS Lookup Failure
+Symptom: Error: creating S3 Bucket (datacenter-staging-706867228): ... Put "http://datacenter-staging-706867228.aws:4566/": dial tcp: lookup datacenter-staging-706867228.aws on 10.96.0.10:53: no such host.
+
+Root Cause: By default, the AWS Terraform provider constructs virtual-hosted-style S3 URLs (<bucket-name>.aws:4566), which fail DNS resolution in local/sandboxed AWS endpoints.
+
+Resolution: Enabled s3_use_path_style = true in provider.tf so S3 API requests route via path-style URLs (http://aws:4566/datacenter-staging-706867228).
