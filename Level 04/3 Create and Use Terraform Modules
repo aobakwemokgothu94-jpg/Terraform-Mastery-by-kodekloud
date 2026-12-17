@@ -1,0 +1,266 @@
+# Terraform Workspaces & Modular Infrastructure — `xfusion`
+
+This project implements a modular, multi-environment AWS infrastructure setup using **Terraform Workspaces** (`dev` and `prod`) and reusable local modules (`network` and `compute`) for the Nautilus DevOps team.
+
+## Objective
+
+- Isolate environment state using two Terraform workspaces: **`dev`** and **`prod`**.
+- Structure the infrastructure into two reusable modules: **`network`** (VPC & Subnet) and **`compute`** (EC2 instance).
+- Standardize resource naming and tagging via a root `locals` block (`xfusion-${terraform.workspace}`, `Project = xfusion`, `Environment = terraform.workspace`).
+- Enforce input safety using variable validation on `KKE_INSTANCE_TYPE` (allowing only `t3.micro` or `t3.large`).
+- Supply environment-specific values with `dev.tfvars` and `prod.tfvars`.
+- Verify both workspaces report `No changes. Your infrastructure matches the configuration.` on `terraform plan`.
+
+---
+
+## Project Structure
+
+```text
+/home/bob/terraform/
+├── main.tf
+├── variables.tf
+├── outputs.tf
+├── provider.tf
+├── dev.tfvars
+├── prod.tfvars
+├── README.MD
+├── .terraform.lock.hcl
+├── terraform.tfstate.d/
+│   ├── dev/
+│   └── prod/
+└── modules/
+    ├── network/
+    │   ├── main.tf
+    │   ├── variables.tf
+    │   └── outputs.tf
+    └── compute/
+        ├── main.tf
+        ├── variables.tf
+        └── outputs.tf
+Module & Root Configuration
+1. Network Module (modules/network/)
+modules/network/variables.tf
+
+Terraform
+variable "KKE_NAME_PREFIX" {
+  description = "Name prefix to use for network resources"
+  type        = string
+}
+
+variable "KKE_VPC_CIDR" {
+  description = "CIDR block for the VPC"
+  type        = string
+}
+
+variable "KKE_TAGS" {
+  description = "Common tags map for network resources"
+  type        = map(string)
+}
+modules/network/main.tf
+
+Terraform
+resource "aws_vpc" "main" {
+  cidr_block = var.KKE_VPC_CIDR
+
+  tags = merge(var.KKE_TAGS, {
+    Name = "${var.KKE_NAME_PREFIX}-vpc"
+  })
+}
+
+resource "aws_subnet" "main" {
+  vpc_id     = aws_vpc.main.id
+  cidr_block = cidrsubnet(var.KKE_VPC_CIDR, 8, 1)
+
+  tags = merge(var.KKE_TAGS, {
+    Name = "${var.KKE_NAME_PREFIX}-subnet"
+  })
+}
+modules/network/outputs.tf
+
+Terraform
+output "kke_vpc_name" {
+  description = "Name of the created VPC"
+  value       = aws_vpc.main.tags["Name"]
+}
+
+output "kke_subnet_name" {
+  description = "Name of the created Subnet"
+  value       = aws_subnet.main.tags["Name"]
+}
+
+output "subnet_id" {
+  description = "ID of the created Subnet"
+  value       = aws_subnet.main.id
+}
+2. Compute Module (modules/compute/)
+modules/compute/variables.tf
+
+Terraform
+variable "KKE_NAME_PREFIX" {
+  description = "Name prefix to use for compute resources"
+  type        = string
+}
+
+variable "KKE_SUBNET_ID" {
+  description = "Subnet ID where the instance will be created"
+  type        = string
+}
+
+variable "KKE_INSTANCE_TYPE" {
+  description = "EC2 instance type"
+  type        = string
+}
+
+variable "KKE_TAGS" {
+  description = "Common tags map for compute resources"
+  type        = map(string)
+}
+modules/compute/main.tf
+
+Terraform
+resource "aws_instance" "main" {
+  ami           = "ami-0c94855ba95c71c99"
+  instance_type = var.KKE_INSTANCE_TYPE
+  subnet_id     = var.KKE_SUBNET_ID
+
+  tags = merge(var.KKE_TAGS, {
+    Name = "${var.KKE_NAME_PREFIX}-instance"
+  })
+}
+modules/compute/outputs.tf
+
+Terraform
+output "kke_instance_name" {
+  description = "Name of the created EC2 instance"
+  value       = aws_instance.main.tags["Name"]
+}
+3. Root Module (/home/bob/terraform/)
+variables.tf
+
+Terraform
+variable "KKE_VPC_CIDR" {
+  description = "CIDR block for the VPC"
+  type        = string
+  default     = "10.0.0.0/16"
+}
+
+variable "KKE_INSTANCE_TYPE" {
+  description = "EC2 instance type"
+  type        = string
+
+  validation {
+    condition     = contains(["t3.micro", "t3.large"], var.KKE_INSTANCE_TYPE)
+    error_message = "KKE_INSTANCE_TYPE must be either t3.micro or t3.large."
+  }
+}
+main.tf
+
+Terraform
+locals {
+  name_prefix = "xfusion-${terraform.workspace}"
+  default_tags = {
+    Project     = "xfusion"
+    Environment = terraform.workspace
+  }
+}
+
+module "network" {
+  source = "./modules/network"
+
+  KKE_NAME_PREFIX = local.name_prefix
+  KKE_VPC_CIDR    = var.KKE_VPC_CIDR
+  KKE_TAGS        = local.default_tags
+}
+
+module "compute" {
+  source = "./modules/compute"
+
+  KKE_NAME_PREFIX   = local.name_prefix
+  KKE_SUBNET_ID     = module.network.subnet_id
+  KKE_INSTANCE_TYPE = var.KKE_INSTANCE_TYPE
+  KKE_TAGS          = local.default_tags
+}
+outputs.tf
+
+Terraform
+output "kke_vpc_name" {
+  description = "Name of the created VPC"
+  value       = module.network.kke_vpc_name
+}
+
+output "kke_subnet_name" {
+  description = "Name of the created Subnet"
+  value       = module.network.kke_subnet_name
+}
+
+output "kke_instance_name" {
+  description = "Name of the created EC2 instance"
+  value       = module.compute.kke_instance_name
+}
+dev.tfvars
+
+Terraform
+KKE_INSTANCE_TYPE = "t3.micro"
+prod.tfvars
+
+Terraform
+KKE_INSTANCE_TYPE = "t3.large"
+Deployment Commands
+Bash
+cd /home/bob/terraform
+terraform init
+
+# Create and apply dev workspace
+terraform workspace new dev || terraform workspace select dev
+terraform apply -var-file="dev.tfvars" -auto-approve
+
+# Create and apply prod workspace
+terraform workspace new prod || terraform workspace select prod
+terraform apply -var-file="prod.tfvars" -auto-approve
+
+# Verify no drift in either workspace
+terraform workspace select dev
+terraform plan -var-file="dev.tfvars"
+
+terraform workspace select prod
+terraform plan -var-file="prod.tfvars"
+Verification & Outputs
+dev Workspace
+VPC: xfusion-dev-vpc (vpc-3136e7a5c5c6081bc, 10.0.0.0/16)
+
+Subnet: xfusion-dev-subnet (subnet-12ae26379730a5b87, 10.0.1.0/24)
+
+EC2 Instance: xfusion-dev-instance (i-b038ab9ccdabf1e41, t3.micro, ami-0c94855ba95c71c99)
+
+Tags: Project = xfusion, Environment = dev
+
+Plan Status: No changes. Your infrastructure matches the configuration.
+
+prod Workspace
+VPC: xfusion-prod-vpc (vpc-a52fc94b24824e6ba, 10.0.0.0/16)
+
+Subnet: xfusion-prod-subnet (subnet-38fded2dc59dc4aa0, 10.0.1.0/24)
+
+EC2 Instance: xfusion-prod-instance (i-d1be905af9f90624d, t3.large, ami-0c94855ba95c71c99)
+
+Tags: Project = xfusion, Environment = prod
+
+Plan Status: No changes. Your infrastructure matches the configuration.
+
+Previews
+Environment Comparison
+Attribute	dev Workspace	prod Workspace
+Instance Type	t3.micro	t3.large
+AMI ID	ami-0c94855ba95c71c99	ami-0c94855ba95c71c99
+VPC CIDR	10.0.0.0/16	10.0.0.0/16
+Subnet CIDR	10.0.1.0/24	10.0.1.0/24
+kke_vpc_name	xfusion-dev-vpc	xfusion-prod-vpc
+kke_subnet_name	xfusion-dev-subnet	xfusion-prod-subnet
+kke_instance_name	xfusion-dev-instance	xfusion-prod-instance
+terraform plan	No changes.	No changes.
+Screenshots
+Terraform Init & Apply (dev workspace): ![Terraform Apply Dev](./screenshots/terraform-apply-dev.png)
+
+Terraform Apply (prod workspace): ![Terraform Apply Prod](./screenshots/terraform-apply-prod.png)
+
+Terraform Plan Verification (No changes.): ![Terraform Plan Verification](./screenshots/terraform-plan-verify.png)
